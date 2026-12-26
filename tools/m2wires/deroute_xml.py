@@ -82,6 +82,9 @@ def main():
                     help='part split y, image px')
     ap.add_argument('--lambda-px', type=float, default=6.0)
     ap.add_argument('--names', default='Part 00 MDEC BUS,Part 01 CPU Core,Part 02 GTE,Part 03 SIO')
+    ap.add_argument('--only', type=int, default=None, choices=[0, 1, 2, 3],
+                    help='emit ONLY this part (one Layer), useful to keep file sizes '
+                         'loadable - the 4-part file was ~350 MB xml and failed to open')
     args = ap.parse_args()
 
     ents = json.load(open(args.entities, encoding='utf-8'))
@@ -94,7 +97,8 @@ def main():
         parts[idx]['children'].append(e)
 
     top = []
-    for i in sorted(parts):
+    emit = sorted(parts) if args.only is None else [args.only]
+    for i in emit:
         top.append({'type': 'Layer', 'label': parts[i]['label'],
                     'lambdaWidth': 0, 'lambdaHeight': 0, 'priority': 0,
                     'children': parts[i]['children']})
@@ -108,7 +112,7 @@ def main():
     with open(args.out, 'wb') as z:
         with zipfile.ZipFile(z, 'w', zipfile.ZIP_DEFLATED) as zf:
             zf.writestr('m2.xml', xml)
-    for i in sorted(parts):
+    for i in emit:
         n = len(parts[i]['children'])
         wv = sum(1 for c in parts[i]['children'] if c['type'] == 'WireInterconnect')
         print('%s: %d entities (%d wires, %d vias)' % (parts[i]['label'], n, wv, n - wv))

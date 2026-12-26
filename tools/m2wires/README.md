@@ -153,6 +153,26 @@ the user's work split; keep it for layer consistency. y=11440 is the rail pair
 
 ## Bulk delivery: XML canvas file, not POST
 
+Opening a large canvas file in Deroute also needed app-side fixes (original
+sources hang for minutes on a 200k-entity file; diagnosed with an instrumented
+build, repro via the new command line):
+
+* `FormMain.PopulateTree` was O(n^2): per entity it linear-scans
+  `expandedList.Any(...)` and rebuilds ALL TreeNodes, then `rootNode.Expand()`
+  materializes them -> 1.2-1.5 s PER CALL even for 6k entities, minutes for
+  200k. Fixed: HashSet lookup + do not descend into containers with >2000
+  children (node shows the count instead).
+* `EntityBox.RemoveEntity` fired `OnEntityCountChanged` per deleted entity;
+  `DeleteGarbage`/`RemoveSmallWires` delete ~1500 short wires one-by-one on
+  every load -> ~1500 full tree rebuilds. Fixed: batch suppression flag, one
+  event per batch.
+* The tilemap image load also fires the event repeatedly; with the fix the
+  event handler skips the rebuild when the entity count is unchanged.
+
+Measured on Part 02 (200853 entities): total load pipeline 1.8 s
+(deserialize 1.27 s, garbage silent, one PopulateTree 92 ms), UI responsive.
+
+
 Agent API throughput measured ~17/s (4 parallel threads; 8/16 threads are
 SLOWER - the server saturates). A whole-chip markup is ~400k entities = hours
 of POSTs, and an app reboot wipes the canvas and restarts entity ids (the task

@@ -82,6 +82,10 @@ def main():
     g = cv2.imread(args.image, cv2.IMREAD_GRAYSCALE)   # uint8, 0.5 GB - do NOT astype(float)
 
     # --- dogleg jogs: adjacent tracks (|dy| ~ pitch), small gap, small overlap
+    # A jog entity is ~1 pitch (5.712 px = 0.95 lambda) long - DeleteGarbage()
+    # (RemoveSmallWires, < 1.0 lambda) DELETES such wires on every load, so each
+    # jog is stretched by JOG_PAD at both ends to stay above 1.05 lambda.
+    JOG_PAD = 1.2    # px per end: jog must exceed 1.0 lambda or DeleteGarbage eats it
     jogs = []
     jog_ends = {}   # id(seg) side -> jog x
     buckets = {}
@@ -92,7 +96,13 @@ def main():
         for kb2 in (kb - 1, kb, kb + 1):
             for j in buckets.get(kb2, ()):
                 b = segs[j]
-                if j <= i or abs(b['yc'] - a['yc']) < 3.5 or abs(b['yc'] - a['yc']) > 7.8:
+                if j <= i:
+                    continue
+                dy = abs(b['yc'] - a['yc'])
+                # adjacent track = pitch 5.712; tile phase noise +-1.5 px.
+                # |dy| < 4.6 is a half-pitch cross-tile mismatch (unrelated
+                # tracks -> bogus jog), |dy| > 6.8 is 2 tracks away.
+                if dy < 4.6 or dy > 6.8:
                     continue
                 lo, hi = (a, b) if a['x1'] <= b['x1'] else (b, a)
                 gap = hi['x0'] - lo['x1']
@@ -111,6 +121,11 @@ def main():
     for s in segs:
         x0 = jog_ends.get((id(s), 'L'), s['x0'] - args.ext)
         x1 = jog_ends.get((id(s), 'R'), s['x1'] + args.ext)
+        if x1 - x0 < 6.5:
+            # double-jog stubs: both ends pinned to jog x can shrink below
+            # 1 lambda and DeleteGarbage() would eat the wire on load
+            c = (x0 + x1) / 2.0
+            x0, x1 = c - 3.25, c + 3.25
         spans.append((s, x0, x1))
 
     # --- vias: mid-wire blobs + dark end caps (at the tip)
@@ -157,9 +172,11 @@ def main():
                          'lambdaX': lx(x0), 'lambdaY': ly(s['yc']),
                          'lambdaEndX': lx(x1), 'lambdaEndY': ly(s['yc'])})
     for jx, ya, yb in jogs:
+        if yb < ya:
+            ya, yb = yb, ya
         entities.append({'type': 'WireInterconnect',
-                         'lambdaX': lx(jx), 'lambdaY': ly(ya),
-                         'lambdaEndX': lx(jx), 'lambdaEndY': ly(yb)})
+                         'lambdaX': lx(jx), 'lambdaY': ly(ya - JOG_PAD),
+                         'lambdaEndX': lx(jx), 'lambdaEndY': ly(yb + JOG_PAD)})
     for vx, vy in vias:
         entities.append({'type': 'ViasConnect',
                          'lambdaX': lx(vx), 'lambdaY': ly(vy),
