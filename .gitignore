@@ -7,3 +7,4 @@ cells/active_sequenced/01_cells/*.xml
 cells/active_sequenced/02_cells/*.xml
 cells/active_sequenced/03_cells/*.xml
 temp
+*.pyc

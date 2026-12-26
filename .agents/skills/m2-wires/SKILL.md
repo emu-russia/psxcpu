@@ -9,12 +9,18 @@ Tools live in `tools/m2wires/` (Python 3, numpy + OpenCV, no other deps):
 
 - `tools/m2wires/m2_wires.py` — single-region extraction CLI
 - `tools/m2wires/m2_run_map.py` — strip-by-strip driver for the big map
-- `tools/m2wires/deroute_scan.py` — two-level presence rule for packed/dim
-  regions (recovered wires the stock thresholds miss)
-- `tools/m2wires/deroute_entities.py` — scan JSON → Deroute entities (segments,
-  dogleg jogs, vias) + API poster
-- `tools/m2wires/README.md` — full Deroute task #1 writeup: measured threshold
-  failures, via/jog markup conventions, API pitfalls (encoding, canvas reboot)
+- `tools/m2wires/deroute_scan.py` — two-level presence rule (packed/dim wires)
+  + `island_phase`: parity-correct track phase from bright-interior islands
+  + coherence r (detects tiles with no 5.712 px grid)
+- `tools/m2wires/deroute_run_map.py` — whole-map driver: 680x750 tiles,
+  island phase r>=0.3 / brightness-vote parity 0.2..0.3 / skip r<0.2
+- `tools/m2wires/deroute_entities.py` — scan JSON -> Deroute entities
+  (wire tips, dogleg jogs both directions, cap vias at tips)
+- `tools/m2wires/deroute_xml.py` — entities -> Deroute canvas .xmlz with 4
+  chip-part Layers (bulk alternative to POST /entities)
+- `tools/m2wires/README.md` — full tasks #1-#2 writeup: measured threshold
+  failures, phase tiers, via/jog conventions, chip part cross (x=14307,
+  y=11440), API pitfalls (encoding, canvas reboot, 17 POST/s ceiling)
 
 ## Physical model (validated on this dataset)
 

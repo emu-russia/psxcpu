@@ -1,20 +1,30 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""deroute_entities.py - build Deroute entities from deroute_scan.py JSON.
+"""deroute_entities.py - build Deroute entities from scan JSON.
 
-Conventions validated on Deroute task #1 (see README.md):
+Accepts two scan formats:
+* deroute_scan.py  (crop mode):  segments {track,x0,x1}, grid {pitch,phase}, origin;
+* deroute_run_map.py (global mode): segments {x0,x1,y}, vias {x,y}, origin [0,0].
 
-* one WireInterconnect per straight segment (lambdaX/Y -> lambdaEndX/Y);
+Conventions validated on Deroute tasks #1/#2 (user review fixed v2):
+
+* one WireInterconnect per straight segment; the segment spans the METAL
+  TIPS: presence runs stop at the dark rounded cap, so every free end is
+  extended by --ext (3 px) to the physical tip. A wire must reach THROUGH
+  its end vias - user examples: wire spans tip..tip, vias sit at the tips
+  (e.g. e3 wire 410.5..476.5 with vias at 410.8/476.5). v1 stopped the wire
+  at the presence edge and hung the via 1 px beyond the end - wrong.
 * a dogleg jog is a separate vertical WireInterconnect of ~1 track pitch
   connecting the earlier-ending segment's end to the later-starting
-  segment's start on the adjacent track. Both jog directions (up/down)
-  are paired - the first session build only emitted down-jogs and missed
-  up-jogs like seg(track 18, 115..228) -> seg(track 17, 232..269);
+  segment's start on the adjacent track; the jog-connected wire end
+  extends to the jog x (not --ext). Both jog directions are paired (v1
+  missed up-jogs).
 * vias sit only on m2 wires:
     - mid-wire: dark blobs from scan via_candidates;
-    - end caps: every free wire end that is dark (mean < --cap-dark) gets a
-      via ~1 px outside the run edge. Jog-connected ends and region-boundary
-      ends are excluded; bright ends (T-join / rail merge) fail the check;
+    - end caps: EVERY free wire end that is dark (tip region mean <
+      --cap-dark 160) gets a via AT THE TIP (= the wire endpoint).
+      Boundary ends (wire continues off the image) are excluded; bright
+      ends are T-joins/rail merges - no via, wire still extended;
     - dedup within --dedup px on the same track.
 
 API key is taken from --key or $DEROUTE_KEY (never hardcode it).
@@ -27,130 +37,140 @@ import os
 import sys
 import urllib.request
 
-PITCH, PHASE = 5.712, 5.554      # defaults, overridden by scan JSON grid
-
 
 def main():
     ap = argparse.ArgumentParser(description='scan JSON -> Deroute entities')
-    ap.add_argument('--scan', required=True, help='deroute_scan.py output JSON')
+    ap.add_argument('--scan', required=True, help='deroute_scan/run_map JSON')
     ap.add_argument('--image', required=True, help='source image (cap darkness check)')
     ap.add_argument('--lambda-px', type=float, default=6.0, help='image px per lambda')
     ap.add_argument('--jog-gap', type=int, default=6, help='max x-gap for a dogleg jog')
-    ap.add_argument('--cap-dark', type=float, default=155.0, help='end-cap via darkness')
+    ap.add_argument('--ext', type=float, default=3.0, help='wire tip extension, px')
+    ap.add_argument('--cap-dark', type=float, default=160.0, help='end-cap via darkness')
     ap.add_argument('--dedup', type=float, default=7.0, help='min via spacing on a track')
     ap.add_argument('--out', default=None, help='write entities JSON here')
-    ap.add_argument('--post', action='store_true', help='POST to the Deroute API')
-    ap.add_argument('--url', default='http://127.0.0.1:43127/api/agent/v1')
-    ap.add_argument('--key', default=os.environ.get('DEROUTE_KEY'))
-    ap.add_argument('--agent', default='ZCode')
-    ap.add_argument('--task', default='1')
     args = ap.parse_args()
 
     scan = json.load(open(args.scan, encoding='utf-8'))
-    ox, oy = scan['origin']
-    pitch, phase = scan['grid']['pitch'], scan['grid']['phase']
-    segs = sorted(scan['segments'], key=lambda s: (s['track'], s['x0']))
-    W = scan.get('size', [None])[0]
+    segs_raw = scan.get('segments')
+    if segs_raw is None:
+        segs_raw = [s for w in scan['wires'] for s in w['segments']]
+    global_mode = bool(segs_raw) and 'y' in segs_raw[0]
 
-    import cv2
-    g = cv2.imread(args.image, cv2.IMREAD_GRAYSCALE).astype(float)
-    crop = g[oy:oy + scan['size'][1], ox:ox + scan['size'][0]]
+    if global_mode:
+        W, Hs = scan['size']
+        ox = oy = 0
+        segs = sorted(({'x0': s['x0'], 'x1': s['x1'], 'yc': float(s['y'])}
+                       for s in segs_raw), key=lambda s: (s['yc'], s['x0']))
+        mid_vias = [(float(v['x']), float(v['y'])) for v in scan['vias']]
+    else:
+        ox, oy = scan['origin']
+        W, Hs = scan.get('size', [None, None])
+        pitch, phase = scan['grid']['pitch'], scan['grid']['phase']
+        segs = sorted(({'x0': s['x0'], 'x1': s['x1'],
+                        'yc': oy + phase + s['track'] * pitch}
+                       for s in segs_raw), key=lambda s: (s['yc'], s['x0']))
+        mid_vias = [(float(v['x']) + ox, oy + phase + v['track'] * pitch)
+                    for v in scan['via_candidates']]
 
     def lx(x):
         return round((ox + x) / args.lambda_px, 5)
 
-    def ly(track):
-        return round((oy + phase + track * pitch) / args.lambda_px, 5)
+    def ly(yc):
+        return round((oy + yc) / args.lambda_px, 5)
 
-    # --- dogleg jogs: adjacent tracks, small gap, small overlap; both directions
+    import cv2
+    g = cv2.imread(args.image, cv2.IMREAD_GRAYSCALE)   # uint8, 0.5 GB - do NOT astype(float)
+
+    # --- dogleg jogs: adjacent tracks (|dy| ~ pitch), small gap, small overlap
     jogs = []
-    jog_ends = set()
+    jog_ends = {}   # id(seg) side -> jog x
+    buckets = {}
+    for i, s in enumerate(segs):
+        buckets.setdefault(int(round(s['yc'] / 5.712)), []).append(i)
     for i, a in enumerate(segs):
-        for b in segs[i + 1:]:
-            if abs(b['track'] - a['track']) != 1:
-                continue
-            lo, hi = (a, b) if a['x1'] <= b['x1'] else (b, a)
-            gap = hi['x0'] - lo['x1']
-            ov = min(a['x1'], b['x1']) - max(a['x0'], b['x0'])
-            if not (-args.jog_gap <= gap <= args.jog_gap and ov <= args.jog_gap):
-                continue
-            jx = (lo['x1'] + hi['x0']) / 2.0
-            pair = tuple(sorted((lo['track'], hi['track'])))
-            if any(abs(gx - jx) < 3 and tuple(sorted((gf, gt))) == pair
-                   for gx, gf, gt in jogs):
-                continue
-            jogs.append((jx, lo['track'], hi['track']))
-            jog_ends.add((id(lo), 'R'))
-            jog_ends.add((id(hi), 'L'))
+        kb = int(round(a['yc'] / 5.712))
+        for kb2 in (kb - 1, kb, kb + 1):
+            for j in buckets.get(kb2, ()):
+                b = segs[j]
+                if j <= i or abs(b['yc'] - a['yc']) < 3.5 or abs(b['yc'] - a['yc']) > 7.8:
+                    continue
+                lo, hi = (a, b) if a['x1'] <= b['x1'] else (b, a)
+                gap = hi['x0'] - lo['x1']
+                ov = min(a['x1'], b['x1']) - max(a['x0'], b['x0'])
+                if not (-args.jog_gap <= gap <= args.jog_gap and ov <= args.jog_gap):
+                    continue
+                jx = (lo['x1'] + hi['x0']) / 2.0
+                if any(abs(gx - jx) < 3 and abs(ga - a['yc']) < 3 for gx, ga, _ in jogs):
+                    continue
+                jogs.append((jx, a['yc'], b['yc']))
+                jog_ends[(id(lo), 'R')] = jx
+                jog_ends[(id(hi), 'L')] = jx
 
-    # --- vias: mid-wire blobs + dark end caps
-    vias = [(float(v['x']), v['track']) for v in scan['via_candidates']]
+    # --- wire endpoints: metal tips (jog ends extend to the jog x)
+    spans = []
     for s in segs:
-        yc = int(round(phase + s['track'] * pitch)) - 1
-        ends = [('L', s['x0'], slice(yc - 1, yc + 4), slice(max(0, s['x0'] - 3), s['x0']), -1),
-                ('R', s['x1'], slice(yc - 1, yc + 4), slice(s['x1'] + 1, s['x1'] + 4), 1)]
-        for side, cx, rws, cls, off in ends:
+        x0 = jog_ends.get((id(s), 'L'), s['x0'] - args.ext)
+        x1 = jog_ends.get((id(s), 'R'), s['x1'] + args.ext)
+        spans.append((s, x0, x1))
+
+    # --- vias: mid-wire blobs + dark end caps (at the tip)
+    vias = list(mid_vias)
+    ncaps = 0
+    for s, x0, x1 in spans:
+        yc = int(round(s['yc'])) - 1
+        ends = [('L', x0, slice(yc - 1, yc + 4), slice(max(0, int(x0) - 3), int(x0) + 1)),
+                ('R', x1, slice(yc - 1, yc + 4), slice(int(x1), int(x1) + 4))]
+        for side, cx, rws, cls in ends:
             if cx <= 1 or (W is not None and cx >= W - 1):
                 continue
             if (id(s), side) in jog_ends:
                 continue
-            if crop[rws, cls].mean() >= args.cap_dark:
+            if g[rws, cls].mean() >= args.cap_dark:
                 continue
-            vias.append((float(cx) + off, s['track']))
+            vias.append((float(cx), float(s['yc'])))
+            ncaps += 1
     vias.sort(key=lambda v: (v[1], v[0]))
     dedup = []
+    grid = {}          # spatial hash: (y//2, x//16) -> kept vias (vias is O(n^2) otherwise)
+    cell = 16.0
     for v in vias:
-        if any(v[1] == u[1] and abs(v[0] - u[0]) < args.dedup for u in dedup):
-            continue
-        dedup.append(v)
+        key = (int(v[1] // 2), int(v[0] // cell))
+        clash = False
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                for u in grid.get((key[0] + dy, key[1] + dx), ()):
+                    if abs(v[1] - u[1]) < 1.0 and abs(v[0] - u[0]) < args.dedup:
+                        clash = True
+                        break
+                if clash:
+                    break
+            if clash:
+                break
+        if not clash:
+            dedup.append(v)
+            grid.setdefault(key, []).append(v)
     vias = dedup
 
     entities = []
-    for s in segs:
+    for s, x0, x1 in spans:
         entities.append({'type': 'WireInterconnect',
-                         'lambdaX': lx(s['x0']), 'lambdaY': ly(s['track']),
-                         'lambdaEndX': lx(s['x1']), 'lambdaEndY': ly(s['track'])})
-    for jx, tf, tt in jogs:
+                         'lambdaX': lx(x0), 'lambdaY': ly(s['yc']),
+                         'lambdaEndX': lx(x1), 'lambdaEndY': ly(s['yc'])})
+    for jx, ya, yb in jogs:
         entities.append({'type': 'WireInterconnect',
-                         'lambdaX': lx(jx), 'lambdaY': round((oy + phase + tf * pitch) / args.lambda_px, 5),
-                         'lambdaEndX': lx(jx), 'lambdaEndY': round((oy + phase + tt * pitch) / args.lambda_px, 5)})
-    for vx, vt in vias:
+                         'lambdaX': lx(jx), 'lambdaY': ly(ya),
+                         'lambdaEndX': lx(jx), 'lambdaEndY': ly(yb)})
+    for vx, vy in vias:
         entities.append({'type': 'ViasConnect',
-                         'lambdaX': lx(vx), 'lambdaY': ly(vt),
+                         'lambdaX': lx(vx), 'lambdaY': ly(vy),
                          'lambdaWidth': 1, 'lambdaHeight': 1})
 
     print('segments %d, jogs %d, vias %d (mid %d, cap %d) -> %d entities'
-          % (len(segs), len(jogs), len(vias),
-             len(scan['via_candidates']), len(vias) - len(scan['via_candidates']),
-             len(entities)))
+          % (len(segs), len(jogs), len(vias), len(mid_vias), ncaps, len(entities)))
     if args.out:
         with open(args.out, 'w', encoding='utf-8') as f:
             json.dump(entities, f, indent=1)
         print('written %s' % args.out)
-
-    if args.post:
-        if not args.key:
-            sys.exit('--post requires --key or $DEROUTE_KEY')
-        hdr = {'Authorization': 'Bearer ' + args.key,
-               'Content-Type': 'application/json',
-               'X-Agent-Name': args.agent, 'X-Agent-Task': args.task}
-        ok = fail = 0
-        for k, e in enumerate(entities):
-            req = urllib.request.Request(args.url + '/entities',
-                                         data=json.dumps(e, ensure_ascii=False).encode('utf-8'),
-                                         headers=hdr, method='POST')
-            try:
-                with urllib.request.urlopen(req, timeout=15) as r:
-                    ok += 1 if r.status in (200, 201) else 0
-                    if r.status not in (200, 201):
-                        fail += 1
-                        print('HTTP %s %s' % (r.status, e))
-            except Exception as ex:
-                fail += 1
-                print('ERR %s %s' % (ex, e))
-            if (k + 1) % 50 == 0:
-                print('posted %d/%d' % (k + 1, len(entities)))
-        print('posted ok=%d fail=%d' % (ok, fail))
 
 
 if __name__ == '__main__':
