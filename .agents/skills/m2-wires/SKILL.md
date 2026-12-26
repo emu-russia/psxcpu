@@ -9,6 +9,12 @@ Tools live in `tools/m2wires/` (Python 3, numpy + OpenCV, no other deps):
 
 - `tools/m2wires/m2_wires.py` — single-region extraction CLI
 - `tools/m2wires/m2_run_map.py` — strip-by-strip driver for the big map
+- `tools/m2wires/deroute_scan.py` — two-level presence rule for packed/dim
+  regions (recovered wires the stock thresholds miss)
+- `tools/m2wires/deroute_entities.py` — scan JSON → Deroute entities (segments,
+  dogleg jogs, vias) + API poster
+- `tools/m2wires/README.md` — full Deroute task #1 writeup: measured threshold
+  failures, via/jog markup conventions, API pitfalls (encoding, canvas reboot)
 
 ## Physical model (validated on this dataset)
 
@@ -120,6 +126,9 @@ coordinates** and converts them per strip; they are stored in each strip JSON as
 | Symptom | Fix |
 |---|---|
 | Faint/dim wires missed | lower `--c-th` to 35–40 (watch pad/via-array false positives) |
+| Thin wires with interior 160–169 missed (JPEG softening: only ~2 bright rows, 3-row mean dips under `--int-min`) | lower `--int-min` to 150 (task #1: user's own example wires were missed at 170) |
+| Real wires packed against a neighbour missed (shared valley 128–150 → one-sided contrast 15–30); lowering `--c-th` to 35 does NOT fix and adds phantom full-width rows | use `deroute_scan.py`: strict rule (int≥170, c≥45) OR loose rule (int≥158, c≥18); gap interiors ~100–130 and bright-band edges still rejected |
+| Vias overcounted on dim wires (interior < `INT_MIN` 170 flagged as one giant blob) | `deroute_scan.py --via-int 150` (via threshold must sit under wire interior, over pad darkness) |
 | False positives on via arrays / pads (dotted texture) | raise `--c-th` to 45–50 |
 | Wires broken every ~40 px | raise `--gap-bridge` (wires crossing many vias) |
 | Dogleg not merged (two segments, adjacent tracks, same end x) | it is a jog with a gap > `GAP_JOINT` (4 px); raise JOG_MAX/GAP_JOINT in code |
@@ -131,7 +140,14 @@ coordinates** and converts them per strip; they are stored in each strip JSON as
 - The detector is horizontal-only by design (m2 in this dataset is a horizontal
   layer). Vertical m1 in standard-cell areas produces almost no false positives
   at `--c-th 45`; dotted via arrays and pad frames can — keep `--c-th ≥ 45`.
+- Regular ~20 px-spaced dark marks ON wires can be via pads OR m1 verticals
+  showing through the thin metal; the valley-darkness discriminator was
+  inconclusive (task #1). Default to marking them as vias — vias can only sit on
+  m2 wires — but flag the ambiguity to the user.
 - `--fit-grid` (pairing-based) is accurate for pitch but can fail on strips with
   fully packed wires; pitch is constant per photo — fit it once, then only use
   `--fit-phase` / `--refit-phase`.
 - Python must run with `-I` (isolated) when invoked from data directories.
+- For Deroute-app markup tasks (entities, vias-on-wires, dogleg jogs, API
+  pitfalls like cp1251 mojibake and canvas wipe on reboot) follow
+  `tools/m2wires/README.md` — it documents the validated task #1 workflow.
